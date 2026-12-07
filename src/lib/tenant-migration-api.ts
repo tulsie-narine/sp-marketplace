@@ -3838,6 +3838,7 @@ export async function runTenantMigration({
   const destinationDeliverableClientIdCache = new Map<string, string>();
   const destinationContactCache = new Map<string, DestinationContact[]>();
   const assessmentPreflightRecords = new Map<string, Record<string, any>[]>();
+  const assessmentPreflightErrors = new Map<string, unknown>();
   const sameTenantClone = sourceApiKey.trim() === destinationApiKey.trim();
   const reportStatus = (message: string) => onStatus?.(message);
   const sourceClientLookup = new Map(
@@ -3976,15 +3977,23 @@ export async function runTenantMigration({
   if (selectedObjects.assessments) {
     reportStatus("Discovering source assessments");
     for (const mapping of mappings) {
+      if (mapping.skip || !mapping.dstClientId) continue;
       const sourceClient = sourceClientLookup.get(mapping.srcClientId);
       if (!sourceClient) continue;
-      const assessments = await fetchObjectRecords(
-        sourceApiKey,
-        "assessments",
-        sourceClient,
-        sourceDeliverableClientIdCache
-      );
-      assessmentPreflightRecords.set(sourceClient.id, assessments);
+      // A failed read (for example a 403 when the key lacks the Assessments
+      // permission) must not abort the run: it is reported against this
+      // client's Assessments step in the main loop below.
+      try {
+        const assessments = await fetchObjectRecords(
+          sourceApiKey,
+          "assessments",
+          sourceClient,
+          sourceDeliverableClientIdCache
+        );
+        assessmentPreflightRecords.set(sourceClient.id, assessments);
+      } catch (error) {
+        assessmentPreflightErrors.set(sourceClient.id, error);
+      }
     }
   }
 
@@ -4020,6 +4029,9 @@ export async function runTenantMigration({
 
       let records: Record<string, any>[] = [];
       try {
+        if (type === "assessments" && assessmentPreflightErrors.has(sourceClient.id)) {
+          throw assessmentPreflightErrors.get(sourceClient.id);
+        }
         records =
           type === "assessments" && assessmentPreflightRecords.has(sourceClient.id)
             ? assessmentPreflightRecords.get(sourceClient.id) || []
