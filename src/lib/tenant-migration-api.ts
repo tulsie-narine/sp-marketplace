@@ -111,6 +111,8 @@ export interface MigrationResult {
   relationshipLog: RelationshipLogEntry[];
   totalCreated: number;
   totalFailures: number;
+  /** Records skipped because an earlier run already migrated them. */
+  totalSkipped?: number;
   debugDiagnostics?: MigrationDebugEntry[];
 }
 
@@ -124,6 +126,8 @@ export interface RunMigrationParams {
   primaryDestinationUserId?: string | null;
   /** Reviewed source -> destination user pairing; built automatically when omitted. */
   userMap?: UserResolutionMap | null;
+  /** Re-create records that an earlier run already migrated (default: skip them). */
+  ignorePriorRuns?: boolean;
   onClientProgress: (
     clientIndex: number,
     progress: ClientMigrationProgress
@@ -2567,6 +2571,492 @@ async function fetchObjectRecords(
   return detailed;
 }
 
+// ---------------------------------------------------------------------------
+// Assessment date + answer mapping helpers
+// ---------------------------------------------------------------------------
+
+/** Source assessments expose the performed date as `evaluated_at`. */
+export function resolveAssessmentEvaluateAt(record: Record<string, any>): string {
+  for (const candidate of [
+    record.evaluated_at,
+    record.evaluate_at,
+    record.record_updated_at,
+  ]) {
+    if (isIsoDateTime(candidate)) return candidate;
+  }
+  return new Date().toISOString();
+}
+
+interface AssessmentCriterionView {
+  id: string | null;
+  templateId: string | null;
+  label: string | null;
+  text: string | null;
+  selected: boolean;
+}
+
+interface AssessmentQuestionView {
+  id: string | null;
+  templateId: string | null;
+  title: string | null;
+  categoryTitle: string | null;
+  categoryIndex: number;
+  questionIndex: number;
+  criteria: AssessmentCriterionView[];
+}
+
+function readAssessmentQuestions(
+  assessment: Record<string, any>
+): AssessmentQuestionView[] {
+  const result: AssessmentQuestionView[] = [];
+  const categories = Array.isArray(assessment.category_list)
+    ? assessment.category_list
+    : [];
+  categories.forEach((category, categoryIndex) => {
+    if (!isRecord(category)) return;
+    const questions = Array.isArray(category.question_list)
+      ? category.question_list
+      : [];
+    questions.forEach((question, questionIndex) => {
+      if (!isRecord(question)) return;
+      const criteria = (
+        Array.isArray(question.criteria_list) ? question.criteria_list : []
+      ).map((criterion): AssessmentCriterionView => {
+        const c = isRecord(criterion) ? criterion : {};
+        return {
+          id: asText(c.assessment_criterion_id) || asText(c.criterion_id),
+          templateId: asText(c.assessment_template_criterion_id),
+          label: asText(c.label_enum) || asText(c.label),
+          text: asText(c.description) || asText(c.title),
+          selected: c.is_selected === true || c.selected === true,
+        };
+      });
+      result.push({
+        id: asText(question.assessment_question_id) || asText(question.question_id),
+        templateId: asText(question.assessment_template_question_id),
+        title: asText(question.title) || asText(question.name),
+        categoryTitle: asText(category.title) || asText(category.name),
+        categoryIndex,
+        questionIndex,
+        criteria,
+      });
+    });
+  });
+  return result;
+}
+
+export interface AssessmentAnswerMapping {
+  evaluations: { question_id: string; selected_criteria_id: string }[];
+  selectedCount: number;
+  unmapped: string[];
+}
+
+function sameText(a: string | null, b: string | null) {
+  return normalizeTemplateTitle(a) === normalizeTemplateTitle(b);
+}
+
+/**
+ * Copied templates get new question and criterion IDs, so source answers are
+ * matched to the destination assessment by structure: template IDs when they
+ * are shared, otherwise category + question title, otherwise position.
+ */
+export function mapAssessmentAnswers(
+  source: Record<string, any>,
+  destination: Record<string, any>
+): AssessmentAnswerMapping {
+  const sourceQuestions = readAssessmentQuestions(source);
+  const destinationQuestions = readAssessmentQuestions(destination);
+  const used = new Set<AssessmentQuestionView>();
+  const evaluations: AssessmentAnswerMapping["evaluations"] = [];
+  const unmapped: string[] = [];
+  let selectedCount = 0;
+
+  for (const question of sourceQuestions) {
+    const selected = question.criteria.find((c) => c.selected);
+    if (!selected) continue;
+    selectedCount += 1;
+    const label = `${question.categoryTitle || `Category ${question.categoryIndex + 1}`} / ${question.title || `Question ${question.questionIndex + 1}`}`;
+
+    const available = destinationQuestions.filter((q) => !used.has(q) && q.id);
+    const target =
+      (question.templateId &&
+        available.find((q) => q.templateId === question.templateId)) ||
+      (question.title &&
+        available.find(
+          (q) =>
+            sameText(q.title, question.title) &&
+            sameText(q.categoryTitle, question.categoryTitle)
+        )) ||
+      available.find(
+        (q) =>
+          q.categoryIndex === question.categoryIndex &&
+          q.questionIndex === question.questionIndex &&
+          (!q.title || !question.title || sameText(q.title, question.title))
+      ) ||
+      null;
+    if (!target || !target.id) {
+      unmapped.push(label);
+      continue;
+    }
+
+    const selectedIndex = question.criteria.indexOf(selected);
+    const criterion =
+      (selected.templateId &&
+        target.criteria.find((c) => c.templateId === selected.templateId)) ||
+      (selected.label &&
+        target.criteria.find((c) => c.label === selected.label)) ||
+      (selected.text &&
+        target.criteria.find((c) => sameText(c.text, selected.text))) ||
+      (target.criteria.length === question.criteria.length
+        ? target.criteria[selectedIndex]
+        : null) ||
+      null;
+    if (!criterion || !criterion.id) {
+      unmapped.push(label);
+      continue;
+    }
+
+    used.add(target);
+    evaluations.push({
+      question_id: target.id,
+      selected_criteria_id: criterion.id,
+    });
+  }
+
+  return { evaluations, selectedCount, unmapped };
+}
+
+/** Question id -> selected criterion id for the answers saved on an assessment. */
+export function readSelectedAnswers(assessment: Record<string, any>) {
+  const answers = new Map<string, string>();
+  for (const question of readAssessmentQuestions(assessment)) {
+    const selected = question.criteria.find((c) => c.selected);
+    if (question.id && selected?.id) answers.set(question.id, selected.id);
+  }
+  return answers;
+}
+
+function unwrapAssessment(detail: Record<string, any>): Record<string, any> {
+  return isRecord(detail.assessment) ? detail.assessment : detail;
+}
+
+function buildBlockingEntry(
+  clientName: string,
+  objectType: string,
+  recordName: string,
+  errorCode: string,
+  detail: string
+): MigrationErrorEntry {
+  return {
+    clientName,
+    objectType,
+    recordName,
+    errorCode,
+    errorDetail: detail,
+    severity: "error",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Retry safety: a ledger of source records already created in the destination
+// ---------------------------------------------------------------------------
+
+const LEDGER_STORAGE_KEY = "tenant-migration-ledger-v1";
+
+type LedgerStorage = Pick<Storage, "getItem" | "setItem">;
+
+export interface MigrationLedger {
+  get(type: string, srcRecordId: string, dstClientId: string): string | undefined;
+  set(type: string, srcRecordId: string, dstClientId: string, newId: string): void;
+}
+
+export function fingerprintKeys(sourceKey: string, destinationKey: string) {
+  let hash = 5381;
+  const text = `${sourceKey.trim()}\u0000${destinationKey.trim()}`;
+  for (let i = 0; i < text.length; i += 1) {
+    hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0;
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function defaultLedgerStorage(): LedgerStorage | null {
+  try {
+    return typeof window !== "undefined" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function createMigrationLedger(
+  fingerprint: string,
+  storage: LedgerStorage | null = defaultLedgerStorage()
+): MigrationLedger {
+  const read = (): Record<string, Record<string, string>> => {
+    try {
+      const parsed = JSON.parse(storage?.getItem(LEDGER_STORAGE_KEY) || "{}");
+      return isRecord(parsed) ? (parsed as Record<string, Record<string, string>>) : {};
+    } catch {
+      return {};
+    }
+  };
+  const keyOf = (type: string, srcId: string, dstClientId: string) =>
+    `${dstClientId}|${type}|${srcId}`;
+  return {
+    get: (type, srcRecordId, dstClientId) =>
+      read()[fingerprint]?.[keyOf(type, srcRecordId, dstClientId)],
+    set: (type, srcRecordId, dstClientId, newId) => {
+      if (!storage) return;
+      const all = read();
+      all[fingerprint] = {
+        ...(all[fingerprint] || {}),
+        [keyOf(type, srcRecordId, dstClientId)]: newId,
+      };
+      try {
+        storage.setItem(LEDGER_STORAGE_KEY, JSON.stringify(all));
+      } catch {
+        // Storage full or blocked: retries just lose their duplicate guard.
+      }
+    },
+  };
+}
+
+// Destination assessments per client, loaded once per run, so a retry can
+// reuse an assessment an earlier run already created instead of duplicating it.
+const destinationAssessmentCache = new Map<string, Record<string, any>[]>();
+const claimedDestinationAssessments = new Set<string>();
+
+async function findReusableAssessment(
+  apiKey: string,
+  clientId: string,
+  title: string,
+  templateId: string
+): Promise<string | null> {
+  const cacheKey = `${apiKey}|${clientId}`;
+  let existing = destinationAssessmentCache.get(cacheKey);
+  if (!existing) {
+    try {
+      existing = await fetchAllPages<Record<string, any>>(apiKey, (cursor) => {
+        const params = new URLSearchParams({
+          "filter[client.id]": clientId,
+          page_size: "100",
+        });
+        if (cursor) params.set("cursor", cursor);
+        return `/lifecycle-manager/v1/assessments?${params.toString()}`;
+      });
+    } catch {
+      existing = [];
+    }
+    destinationAssessmentCache.set(cacheKey, existing);
+  }
+  const match = existing.find((item) => {
+    const id = asText(item.id);
+    if (!id || claimedDestinationAssessments.has(`${apiKey}|${id}`)) return false;
+    const itemTemplate = asText(item.assessment_template_id);
+    return (
+      sameText(asText(item.title), title) &&
+      (!itemTemplate || itemTemplate === templateId)
+    );
+  });
+  const id = match ? asText(match.id) : null;
+  if (id) claimedDestinationAssessments.add(`${apiKey}|${id}`);
+  return id;
+}
+
+// ---------------------------------------------------------------------------
+// Client tags and account team
+// ---------------------------------------------------------------------------
+
+export interface ClientAssignmentCatalogs {
+  destinationTagIdsByName: Map<string, string>;
+  destinationRoleIdsByLabel: Map<string, string>;
+  destinationUsers: DestinationUserOption[];
+  userMap: UserResolutionMap | null;
+}
+
+export async function loadClientAssignmentCatalogs(
+  destinationApiKey: string,
+  destinationUsers: DestinationUserOption[],
+  userMap: UserResolutionMap | null
+): Promise<ClientAssignmentCatalogs> {
+  const tags = await proxyCallWithRetry<{ data?: Record<string, any>[] }>(
+    destinationApiKey,
+    "/app/v1/tags?filter[domain]=eq:Client"
+  );
+  const roles = await proxyCallWithRetry<{ data?: Record<string, any>[] }>(
+    destinationApiKey,
+    "/app/v1/account-team/roles"
+  );
+  const destinationTagIdsByName = new Map<string, string>();
+  for (const tag of tags.data || []) {
+    const id = asText(tag.tag_id);
+    const name = normalizeTemplateTitle(asText(tag.name));
+    if (id && name) destinationTagIdsByName.set(name, id);
+  }
+  const destinationRoleIdsByLabel = new Map<string, string>();
+  for (const role of roles.data || []) {
+    const id = asText(role.account_team_member_role_id);
+    const label = normalizeTemplateTitle(asText(role.role_label));
+    if (id && label) destinationRoleIdsByLabel.set(label, id);
+  }
+  return { destinationTagIdsByName, destinationRoleIdsByLabel, destinationUsers, userMap };
+}
+
+/** Try each id a client is known by; /app/v1 accepts the id from its own list endpoint. */
+async function callWithClientIds<T>(
+  client: MigrationClient,
+  run: (clientId: string) => Promise<T>
+): Promise<{ result: T; clientId: string }> {
+  const ids = [...new Set([client.id, client.coreId].filter((v): v is string => Boolean(v)))];
+  let lastError: unknown;
+  for (const id of ids) {
+    try {
+      return { result: await run(id), clientId: id };
+    } catch (error) {
+      lastError = error;
+      const detail = error instanceof Error ? error.message : "";
+      if (!/^(400|404)\b/.test(detail)) throw error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Client not found");
+}
+
+/**
+ * Re-applies the source client's tags and account team on the destination.
+ * Uses additive endpoints only, so existing destination assignments are kept.
+ */
+export async function migrateClientAssignments(
+  sourceApiKey: string,
+  destinationApiKey: string,
+  sourceClient: MigrationClient,
+  destinationClient: MigrationClient,
+  catalogs: ClientAssignmentCatalogs,
+  clientName: string
+): Promise<{ applied: number; failures: MigrationErrorEntry[] }> {
+  const failures: MigrationErrorEntry[] = [];
+  let applied = 0;
+  const fail = (record: string, code: string, detail: string) =>
+    failures.push(buildBlockingEntry(clientName, "Client settings", record, code, detail));
+
+  let sourceDetail: Record<string, any>;
+  try {
+    const { result } = await callWithClientIds(sourceClient, (id) =>
+      proxyCallWithRetry<Record<string, any>>(sourceApiKey, `/app/v1/clients/${encodeURIComponent(id)}`)
+    );
+    sourceDetail = unwrapClient(result);
+  } catch (error) {
+    fail("Client profile", "CLIENT_READ_FAILED", error instanceof Error ? error.message : "Unknown error");
+    return { applied, failures };
+  }
+
+  // Tags
+  const sourceTags = (Array.isArray(sourceDetail.tags) ? sourceDetail.tags : []).filter(isRecord);
+  const wantedTagIds: string[] = [];
+  const expectedTagNames: string[] = [];
+  for (const tag of sourceTags) {
+    const name = asText(tag.name);
+    if (!name) continue;
+    const id = catalogs.destinationTagIdsByName.get(normalizeTemplateTitle(name) || "");
+    if (id) {
+      wantedTagIds.push(id);
+      expectedTagNames.push(name);
+    } else {
+      fail(name, "TAG_NOT_IN_DESTINATION", `Tag '${name}' is on the source client but no matching Client tag exists in the destination catalog.`);
+    }
+  }
+  if (wantedTagIds.length > 0) {
+    try {
+      await callWithClientIds(destinationClient, (id) =>
+        proxyCallWithRetry(destinationApiKey, "/app/v1/clients/tags", "PATCH", {
+          client_ids: [id],
+          tag_ids: wantedTagIds,
+          operation: "Add",
+        })
+      );
+      applied += wantedTagIds.length;
+    } catch (error) {
+      fail(expectedTagNames.join(", "), "TAG_ASSIGN_FAILED", error instanceof Error ? error.message : "Unknown error");
+    }
+  }
+
+  // Account team
+  const members = (Array.isArray(sourceDetail.account_team_members) ? sourceDetail.account_team_members : [])
+    .filter(isRecord)
+    .filter((m) => m.is_active !== false);
+  const expectedMembers: { email: string; userId: string }[] = [];
+  for (const member of members) {
+    const email = asText(member.email)?.toLowerCase() || null;
+    const display = email || [asText(member.first_name), asText(member.last_name)].filter(Boolean).join(" ") || "Unknown member";
+    const userId =
+      resolveMappedUser(catalogs.userMap, [], [email]) ||
+      (email
+        ? catalogs.destinationUsers.find((u) => u.email?.toLowerCase() === email)?.id || null
+        : null);
+    if (!userId) {
+      fail(display, "TEAM_USER_UNMATCHED", `Team member '${display}' has no matching destination user.`);
+      continue;
+    }
+    const roleLabel = asText(member.role);
+    const roleId = roleLabel
+      ? catalogs.destinationRoleIdsByLabel.get(normalizeTemplateTitle(roleLabel) || "")
+      : undefined;
+    if (roleLabel && !roleId) {
+      fail(display, "TEAM_ROLE_MISSING", `Role '${roleLabel}' does not exist in the destination; '${display}' was assigned without a role.`);
+    }
+    try {
+      await callWithClientIds(destinationClient, (id) =>
+        proxyCallWithRetry(destinationApiKey, "/app/v1/clients/account-team", "PUT", {
+          client_ids: [id],
+          members: [{ user_id: userId, ...(roleId ? { account_team_member_role_id: roleId } : {}) }],
+        })
+      );
+      applied += 1;
+      if (email) expectedMembers.push({ email, userId });
+    } catch (error) {
+      fail(display, "TEAM_ASSIGN_FAILED", error instanceof Error ? error.message : "Unknown error");
+    }
+  }
+
+  // Verify what actually landed
+  if (wantedTagIds.length > 0 || expectedMembers.length > 0) {
+    try {
+      const { result } = await callWithClientIds(destinationClient, (id) =>
+        proxyCallWithRetry<Record<string, any>>(destinationApiKey, `/app/v1/clients/${encodeURIComponent(id)}`)
+      );
+      const destDetail = unwrapClient(result);
+      const destTagNames = new Set(
+        (Array.isArray(destDetail.tags) ? destDetail.tags : [])
+          .filter(isRecord)
+          .map((t) => normalizeTemplateTitle(asText(t.name)))
+      );
+      for (const name of expectedTagNames) {
+        if (!destTagNames.has(normalizeTemplateTitle(name))) {
+          fail(name, "TAG_NOT_VERIFIED", `Tag '${name}' was submitted but is not on the destination client.`);
+        }
+      }
+      const destEmails = new Set(
+        (Array.isArray(destDetail.account_team_members) ? destDetail.account_team_members : [])
+          .filter(isRecord)
+          .map((m) => asText(m.email)?.toLowerCase())
+      );
+      const destUserEmails = new Map(catalogs.destinationUsers.map((u) => [u.id, u.email?.toLowerCase()]));
+      for (const member of expectedMembers) {
+        const destEmail = destUserEmails.get(member.userId) || member.email;
+        if (!destEmails.has(destEmail)) {
+          fail(member.email, "TEAM_NOT_VERIFIED", `'${member.email}' was submitted but is not on the destination client team.`);
+        }
+      }
+    } catch (error) {
+      fail("Verification", "CLIENT_VERIFY_FAILED", error instanceof Error ? error.message : "Unknown error");
+    }
+  }
+
+  return { applied, failures };
+}
+
+function unwrapClient(detail: Record<string, any>): Record<string, any> {
+  return isRecord(detail.client) ? detail.client : detail;
+}
+
 function getIdMaps() {
   return {
     initiatives: new Map<string, string>(),
@@ -3087,155 +3577,136 @@ async function migrateRecord(
       );
     }
 
+    const assessmentTitle = asText(record.title) || "Migrated Assessment";
     const body = {
       client_key: { id: destinationClientId },
-      title: asText(record.title) || "Migrated Assessment",
+      title: assessmentTitle,
       assessment_template_id: destinationTemplateId,
       evaluate_user_id: evaluatorUserId,
-      evaluate_at:
-        (isIsoDateTime(record.evaluate_at) && record.evaluate_at) ||
-        (isIsoDateTime(record.record_updated_at) && record.record_updated_at) ||
-        new Date().toISOString(),
+      evaluate_at: resolveAssessmentEvaluateAt(record),
     };
 
-    const created = await proxyCallWithRetry<{ id: string }>(
+    // A retry must not duplicate an assessment an earlier run already created.
+    const reusedId = await findReusableAssessment(
       destinationApiKey,
-      "/lifecycle-manager/v1/assessments",
-      "POST",
-      body
+      destinationClientId,
+      assessmentTitle,
+      destinationTemplateId
     );
+    const created: { id: string } = reusedId
+      ? { id: reusedId }
+      : await proxyCallWithRetry<{ id: string }>(
+          destinationApiKey,
+          "/lifecycle-manager/v1/assessments",
+          "POST",
+          body
+        );
 
-    // Replay answers from the source assessment by mapping
-    // assessment_template_question_id -> destination question id, and
-    // assessment_template_criterion_id -> destination criterion id.
+    const objectLabel = OBJECT_LABELS.assessments;
+    const blocking = (code: string, detail: string) =>
+      buildBlockingEntry(destinationClient.name, objectLabel, recordName, code, detail);
+
+    if (reusedId) {
+      warnings.push(
+        buildWarning(
+          destinationClient.name,
+          objectLabel,
+          recordName,
+          "A matching assessment already exists in the destination (from an earlier run) and was reused. Its performed date cannot be changed through the API; check it against the source."
+        )
+      );
+    }
+
+    // Replay answers. IDs differ between tenants (copied templates get new
+    // question and criterion IDs), so map by structure, then verify what saved.
     let answersReplayed = 0;
-    let answersUnmapped = 0;
-    let replayErrorMessage: string | null = null;
     try {
-      const sourceQuestionEvaluations: {
-        templateQuestionId: string;
-        templateCriterionId: string;
-      }[] = [];
-
-      const sourceCategories = Array.isArray(record.category_list)
-        ? record.category_list
-        : [];
-      for (const category of sourceCategories) {
-        if (!isRecord(category)) continue;
-        const questions = Array.isArray(category.question_list)
-          ? category.question_list
-          : [];
-        for (const question of questions) {
-          if (!isRecord(question)) continue;
-          const templateQuestionId = asText(
-            question.assessment_template_question_id
-          );
-          if (!templateQuestionId) continue;
-          const criteria = Array.isArray(question.criteria_list)
-            ? question.criteria_list
-            : [];
-          const selected = criteria.find(
-            (c) => isRecord(c) && c.is_selected === true
-          );
-          if (!selected || !isRecord(selected)) continue;
-          const templateCriterionId = asText(
-            selected.assessment_template_criterion_id
-          );
-          if (!templateCriterionId) continue;
-          sourceQuestionEvaluations.push({
-            templateQuestionId,
-            templateCriterionId,
-          });
-        }
-      }
-
-      if (sourceQuestionEvaluations.length > 0) {
-        await sleep(DEFAULT_DELAY_MS);
-        const destinationDetail = await proxyCallWithRetry<Record<string, any>>(
+      await sleep(DEFAULT_DELAY_MS);
+      const destinationAssessment = unwrapAssessment(
+        await proxyCallWithRetry<Record<string, any>>(
           destinationApiKey,
           `/lifecycle-manager/v1/assessments/${created.id}`
+        )
+      );
+      const mapping = mapAssessmentAnswers(record, destinationAssessment);
+      const alreadyAnswered = readSelectedAnswers(destinationAssessment).size > 0;
+
+      if (mapping.selectedCount === 0) {
+        warnings.push(
+          buildWarning(
+            destinationClient.name,
+            objectLabel,
+            recordName,
+            "Assessment created. The source assessment has no selected answers to replay."
+          )
         );
-        const destinationAssessment =
-          (isRecord(destinationDetail.assessment) &&
-            destinationDetail.assessment) ||
-          destinationDetail;
-
-        const destQuestionByTemplateId = new Map<string, string>();
-        const destCriterionByTemplateId = new Map<string, Map<string, string>>();
-
-        const destCategories = Array.isArray(destinationAssessment.category_list)
-          ? destinationAssessment.category_list
-          : [];
-        for (const category of destCategories) {
-          if (!isRecord(category)) continue;
-          const questions = Array.isArray(category.question_list)
-            ? category.question_list
-            : [];
-          for (const question of questions) {
-            if (!isRecord(question)) continue;
-            const tplQId = asText(question.assessment_template_question_id);
-            const qId = asText(question.assessment_question_id);
-            if (!tplQId || !qId) continue;
-            destQuestionByTemplateId.set(tplQId, qId);
-
-            const criteriaMap = new Map<string, string>();
-            const criteria = Array.isArray(question.criteria_list)
-              ? question.criteria_list
-              : [];
-            for (const criterion of criteria) {
-              if (!isRecord(criterion)) continue;
-              const tplCId = asText(criterion.assessment_template_criterion_id);
-              const cId = asText(criterion.assessment_criterion_id);
-              if (!tplCId || !cId) continue;
-              criteriaMap.set(tplCId, cId);
-            }
-            destCriterionByTemplateId.set(tplQId, criteriaMap);
-          }
-        }
-
-        const questionEvaluations: {
-          question_id: string;
-          selected_criteria_id: string;
-        }[] = [];
-        for (const entry of sourceQuestionEvaluations) {
-          const destQuestionId = destQuestionByTemplateId.get(
-            entry.templateQuestionId
+      } else if (alreadyAnswered && reusedId) {
+        warnings.push(
+          buildWarning(
+            destinationClient.name,
+            objectLabel,
+            recordName,
+            "Existing destination assessment already has answers - left untouched so destination edits are kept."
+          )
+        );
+      } else {
+        if (mapping.unmapped.length > 0) {
+          const sample = mapping.unmapped.slice(0, 5).join("; ");
+          warnings.push(
+            blocking(
+              "ANSWERS_UNMAPPED",
+              `${mapping.unmapped.length} of ${mapping.selectedCount} source answer(s) could not be matched to a destination question/criterion (${sample}${mapping.unmapped.length > 5 ? "; ..." : ""}).`
+            )
           );
-          const criteriaMap = destCriterionByTemplateId.get(
-            entry.templateQuestionId
-          );
-          const destCriterionId = criteriaMap?.get(entry.templateCriterionId);
-          if (destQuestionId && destCriterionId) {
-            questionEvaluations.push({
-              question_id: destQuestionId,
-              selected_criteria_id: destCriterionId,
-            });
-          } else {
-            answersUnmapped += 1;
-          }
         }
-
-        if (questionEvaluations.length > 0) {
+        if (mapping.evaluations.length > 0) {
           await sleep(DEFAULT_DELAY_MS);
           await proxyCallWithRetry(
             destinationApiKey,
             `/lifecycle-manager/v1/assessments/${created.id}/evaluate`,
             "PUT",
-            { question_evaluations: questionEvaluations }
+            { question_evaluations: mapping.evaluations }
           );
-          answersReplayed = questionEvaluations.length;
+          const saved = readSelectedAnswers(
+            unwrapAssessment(
+              await proxyCallWithRetry<Record<string, any>>(
+                destinationApiKey,
+                `/lifecycle-manager/v1/assessments/${created.id}`
+              )
+            )
+          );
+          const missing = mapping.evaluations.filter(
+            (e) => saved.get(e.question_id) !== e.selected_criteria_id
+          ).length;
+          answersReplayed = mapping.evaluations.length - missing;
+          if (missing > 0) {
+            warnings.push(
+              blocking(
+                "ANSWERS_NOT_SAVED",
+                `${missing} of ${mapping.evaluations.length} answer(s) were sent but are not saved on the destination assessment.`
+              )
+            );
+          }
         }
       }
     } catch (replayError) {
-      replayErrorMessage =
-        replayError instanceof Error
-          ? replayError.message
-          : "Unknown error replaying assessment answers.";
+      warnings.push(
+        blocking(
+          "ANSWERS_REPLAY_FAILED",
+          `Assessment created but answer replay failed: ${
+            replayError instanceof Error
+              ? replayError.message
+              : "Unknown error replaying assessment answers."
+          }`
+        )
+      );
     }
+    void answersReplayed;
 
     if (
-      asText(record.status) === "Completed" ||
-      asText(record.completion_status)
+      !reusedId &&
+      (asText(record.status) === "Completed" ||
+        asText(record.completion_status))
     ) {
       await sleep(DEFAULT_DELAY_MS);
       await proxyCallWithRetry(
@@ -3243,35 +3714,6 @@ async function migrateRecord(
         `/lifecycle-manager/v1/assessments/${created.id}/completion-status`,
         "PUT",
         { is_completed: true }
-      );
-    }
-
-    if (replayErrorMessage) {
-      warnings.push(
-        buildWarning(
-          destinationClient.name,
-          OBJECT_LABELS.assessments,
-          recordName,
-          `Assessment created but answer replay failed: ${replayErrorMessage}`
-        )
-      );
-    } else if (answersReplayed === 0) {
-      warnings.push(
-        buildWarning(
-          destinationClient.name,
-          OBJECT_LABELS.assessments,
-          recordName,
-          "Assessment created. No selected answers were found on the source to replay."
-        )
-      );
-    } else if (answersUnmapped > 0) {
-      warnings.push(
-        buildWarning(
-          destinationClient.name,
-          OBJECT_LABELS.assessments,
-          recordName,
-          `Assessment created and ${answersReplayed} answer(s) replayed. ${answersUnmapped} answer(s) could not be mapped to destination questions/criteria.`
-        )
       );
     }
 
@@ -3818,6 +4260,7 @@ export async function runTenantMigration({
   destinationClients,
   primaryDestinationUserId,
   userMap: providedUserMap,
+  ignorePriorRuns = false,
   onClientProgress,
   onStatus,
 }: RunMigrationParams): Promise<MigrationResult> {
@@ -3827,6 +4270,7 @@ export async function runTenantMigration({
   const debugDiagnostics: MigrationDebugEntry[] = [];
   let totalCreated = 0;
   let totalFailures = 0;
+  let totalSkipped = 0;
   let destinationMembers: DestinationMember[] = [];
   let destinationUsers: DestinationUserOption[] = [];
   let sourceMembers: SourceMember[] = [];
@@ -3840,6 +4284,11 @@ export async function runTenantMigration({
   const assessmentPreflightRecords = new Map<string, Record<string, any>[]>();
   const assessmentPreflightErrors = new Map<string, unknown>();
   const sameTenantClone = sourceApiKey.trim() === destinationApiKey.trim();
+  destinationAssessmentCache.clear();
+  claimedDestinationAssessments.clear();
+  const ledger = sameTenantClone
+    ? null
+    : createMigrationLedger(fingerprintKeys(sourceApiKey, destinationApiKey));
   const reportStatus = (message: string) => onStatus?.(message);
   const sourceClientLookup = new Map(
     sourceClients.map((client) => [client.id, client])
@@ -3878,9 +4327,16 @@ export async function runTenantMigration({
     }
   }
 
-  if (selectedObjects.assessments || selectedObjects.actionItems) {
+  if (
+    selectedObjects.assessments ||
+    selectedObjects.actionItems ||
+    selectedObjects.tags
+  ) {
     reportStatus("Loading destination users");
     destinationUsers = await fetchDestinationUsers(destinationApiKey);
+  }
+
+  if (selectedObjects.assessments || selectedObjects.actionItems) {
     if (!primaryDestinationUserId) {
       throw new Error("Select a primary destination user before starting the migration.");
     }
@@ -3905,7 +4361,8 @@ export async function runTenantMigration({
     (selectedObjects.initiatives ||
       selectedObjects.assessments ||
       selectedObjects.actionItems ||
-      selectedObjects.meetings)
+      selectedObjects.meetings ||
+      selectedObjects.tags)
   ) {
     reportStatus("Matching source users to destination users");
     try {
@@ -3913,6 +4370,23 @@ export async function runTenantMigration({
       userMap = buildUserResolutionMap(report.rows);
     } catch {
       userMap = null;
+    }
+  }
+
+  let assignmentCatalogs: ClientAssignmentCatalogs | null = null;
+  if (selectedObjects.tags && !sameTenantClone) {
+    reportStatus("Loading destination tags and team roles");
+    try {
+      assignmentCatalogs = await loadClientAssignmentCatalogs(
+        destinationApiKey,
+        destinationUsers,
+        userMap
+      );
+    } catch (error) {
+      totalFailures += 1;
+      allErrors.push(
+        buildError("Account", "Client settings", "Tag and team catalogs", error)
+      );
     }
   }
 
@@ -4008,6 +4482,7 @@ export async function runTenantMigration({
     onClientProgress(clientIndex, cloneProgress(progress));
 
     const idMaps = getIdMaps();
+    let assignmentFailures = 0;
     const pendingRelationships: PendingRelationship[] = [];
     const sourceRecordsByType: Partial<
       Record<Exclude<MigrationObjectType, "relationships">, Record<string, any>[]>
@@ -4066,6 +4541,19 @@ export async function runTenantMigration({
       }
 
       for (const record of records) {
+        const priorId =
+          ledger && !ignorePriorRuns && record.id
+            ? ledger.get(type, String(record.id), destinationClient.id)
+            : undefined;
+        if (priorId) {
+          progress.objects[type].succeeded += 1;
+          totalSkipped += 1;
+          if (type === "initiatives") idMaps.initiatives.set(record.id, priorId);
+          if (type === "goals") idMaps.goals.set(record.id, priorId);
+          if (type === "actionItems") idMaps.actionItems.set(record.id, priorId);
+          if (type === "meetings") idMaps.meetings.set(record.id, priorId);
+          continue;
+        }
         await sleep(DEFAULT_DELAY_MS);
         try {
           const result = await migrateRecord(
@@ -4090,6 +4578,15 @@ export async function runTenantMigration({
           if (result.warnings.length > 0) {
             progress.objects[type].errors.push(...result.warnings);
             allErrors.push(...result.warnings);
+          }
+          const blockingWarnings = result.warnings.filter(
+            (entry) => entry.severity !== "warning"
+          ).length;
+          totalFailures += blockingWarnings;
+          // Only a clean record is remembered; a partial one is reused and
+          // repaired (not duplicated) by the destination match on retry.
+          if (ledger && result.newId && record.id && blockingWarnings === 0) {
+            ledger.set(type, String(record.id), destinationClient.id, result.newId);
           }
 
           if (result.debugDiagnostic) {
@@ -4143,6 +4640,34 @@ export async function runTenantMigration({
           ? "failed"
           : "partial";
       onClientProgress(clientIndex, cloneProgress(progress));
+    }
+
+    if (selectedObjects.tags && assignmentCatalogs) {
+      reportStatus(`Applying tags and team for ${mapping.srcClientName}`);
+      try {
+        const assignment = await migrateClientAssignments(
+          sourceApiKey,
+          destinationApiKey,
+          sourceClient,
+          destinationClient,
+          assignmentCatalogs,
+          mapping.srcClientName
+        );
+        allErrors.push(...assignment.failures);
+        totalFailures += assignment.failures.length;
+        totalCreated += assignment.applied;
+        assignmentFailures += assignment.failures.length;
+      } catch (error) {
+        const entry = buildError(
+          mapping.srcClientName,
+          "Client settings",
+          "Tags and team",
+          error
+        );
+        allErrors.push(entry);
+        totalFailures += 1;
+        assignmentFailures += 1;
+      }
     }
 
     try {
@@ -4232,9 +4757,9 @@ export async function runTenantMigration({
       destinationClientName: mapping.dstClientName,
       counts,
       status:
-        objectFailures === 0
+        objectFailures + assignmentFailures === 0
           ? "Complete"
-          : totalRecords === objectFailures
+          : totalRecords === objectFailures && assignmentFailures === 0
           ? "Failed"
           : "Partial",
     });
@@ -4246,6 +4771,7 @@ export async function runTenantMigration({
     relationshipLog,
     totalCreated,
     totalFailures,
+    totalSkipped,
     debugDiagnostics,
   };
 }

@@ -45,7 +45,7 @@ const OBJECT_OPTIONS: { key: keyof SelectedObjects; label: string }[] = [
   { key: "assessments", label: "Assessments" },
   { key: "meetings", label: "Meetings" },
   { key: "deliverables", label: "Deliverables" },
-  { key: "tags", label: "Tags" },
+  { key: "tags", label: "Tags & client team" },
 ];
 
 type FinalTab = (typeof FINAL_TABS)[number];
@@ -215,6 +215,7 @@ export function TenantMigrationWorkspace({
   const [migrationRunning, setMigrationRunning] = useState(false);
   const [migrationStatus, setMigrationStatus] = useState("");
   const [screenOneError, setScreenOneError] = useState<string | null>(null);
+  const [ignorePriorRuns, setIgnorePriorRuns] = useState(false);
   const [finalTab, setFinalTab] = useState<FinalTab>("summary");
 
   const [sourceSearch, setSourceSearch] = useState("");
@@ -518,6 +519,7 @@ export function TenantMigrationWorkspace({
         destinationClients,
         primaryDestinationUserId: requiresPrimaryDestinationUser ? selectedPrimaryDestinationUserId : null,
         userMap: userMatchRows ? buildUserResolutionMap(userMatchRows) : null,
+        ignorePriorRuns,
         onClientProgress: (clientIndex, progress) => {
           setMigrationProgress((prev) => prev.map((item, index) => (index === clientIndex ? progress : item)));
         },
@@ -924,6 +926,20 @@ export function TenantMigrationWorkspace({
               <span className="text-sm text-foreground">{option.label}</span>
             </label>
           ))}
+          <label className="flex items-start gap-3 rounded-md border border-border bg-surface-raised px-4 py-3 text-sm text-foreground">
+            <input
+              type="checkbox"
+              checked={ignorePriorRuns}
+              onChange={(event) => setIgnorePriorRuns(event.target.checked)}
+              className="mt-0.5 accent-primary"
+            />
+            <span>
+              Re-create records already migrated by an earlier run
+              <span className="block text-xs text-muted-foreground">
+                Off by default: a retry skips records this browser already migrated, so nothing is duplicated.
+              </span>
+            </span>
+          </label>
         </div>
         <div className="mt-3 rounded-md border border-primary/20 bg-primary/5 px-4 py-3 text-xs text-muted-foreground">
           Assessment templates are automatically copied when Assessments or Deliverables are selected.
@@ -1221,7 +1237,7 @@ export function TenantMigrationWorkspace({
             <div>
               <h3 className="font-heading text-lg font-bold text-foreground">{copy.completeHeading}</h3>
               <p className="text-sm text-muted-foreground">
-                {migrationResult.clientSummaries.length} clients migrated · {migrationResult.totalCreated} objects created · {migrationResult.totalFailures} failures
+                {migrationResult.clientSummaries.length} clients migrated · {migrationResult.totalCreated} objects created · {migrationResult.totalFailures} failures{migrationResult.totalSkipped ? ` · ${migrationResult.totalSkipped} already migrated (skipped)` : ""}
               </p>
             </div>
             <CheckCircle2 className="h-6 w-6 text-success" />
